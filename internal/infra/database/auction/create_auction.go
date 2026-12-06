@@ -5,7 +5,10 @@ import (
 	"fullcycle-auction_go/configuration/logger"
 	"fullcycle-auction_go/internal/entity/auction_entity"
 	"fullcycle-auction_go/internal/internal_error"
+	"os"
+	"time"
 
+	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 )
 
@@ -46,5 +49,44 @@ func (ar *AuctionRepository) CreateAuction(
 		return internal_error.NewInternalServerError("Error trying to insert auction")
 	}
 
+	// Inicia o fechamento automático em background sem bloquear a thread principal.
+	// Usamos context.Background() (e não o ctx da requisição) porque o ctx do
+	// handler HTTP é cancelado assim que a requisição termina, o que faria o
+	// UpdateOne abaixo falhar com "context canceled" e o leilão nunca fecharia.
+	go ar.scheduleAuctionClose(auctionEntity.Id, GetAuctionInterval())
+
 	return nil
+}
+
+// scheduleAuctionClose aguarda a duração do leilão e altera o status para
+// Completed (fechado) no banco de dados.
+func (ar *AuctionRepository) scheduleAuctionClose(auctionId string, interval time.Duration) {
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+
+	<-timer.C
+
+	// Contexto independente com timeout para garantir que o update conclua
+	// mesmo após o fim da requisição que criou o leilão.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	update := bson.M{"$set": bson.M{"status": auction_entity.Completed}}
+	filter := bson.M{"_id": auctionId}
+	if _, err := ar.Collection.UpdateOne(ctx, filter, update); err != nil {
+		logger.Error("Error trying to update auction", err)
+	}
+}
+
+func GetAuctionInterval() time.Duration {
+	auctionInterval := os.Getenv("AUCTION_INTERVAL")
+
+	if auctionInterval == "" {
+		return 1 * time.Hour
+	}
+	duration, err := time.ParseDuration(auctionInterval)
+	if err != nil {
+		return 1 * time.Hour
+	}
+	return duration
 }
